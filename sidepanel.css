@@ -288,6 +288,43 @@ body {
     font-weight: normal;
 }
 
+/* Server toggle (2005 / 2004) */
+.era-toggle {
+    display: flex;
+    border: 3px solid #2a2a2a;
+    background-color: #2a2a2a;
+    gap: 3px;
+}
+
+.era-btn {
+    flex: 1;
+    background-color: #000000;
+    border: none;
+    color: #9a8f70;
+    padding: 8px 12px;
+    font-family: 'RuneScape', Arial, sans-serif;
+    font-size: 18px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.era-btn:hover {
+    background-color: #3a2a2a;
+    color: #f5e6c0;
+}
+
+.era-btn.active {
+    background-color: #8b4a4a;
+    color: #f5e6c0;
+}
+
+.world-free {
+    font-size: 13px;
+    font-weight: normal;
+    color: #9a8f70;
+    margin-left: 6px;
+}
+
 /* World Switcher Panel Styles */
 .worlds-controls {
     display: flex;

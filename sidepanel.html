@@ -88,10 +88,6 @@
                             <img src="images/itemdb.png" alt="Item Database" class="tool-icon">
                             <span class="tool-text">Item DB</span>
                         </button>
-                        <button class="tool-btn" data-url="https://www.lostcitylabs.com" data-name="Lost City Labs">
-                            <img src="images/lcl.png" alt="Lost City Labs" class="tool-icon">
-                            <span class="tool-text">Lost City Labs</span>
-                        </button>
                     </div>
                 </div>
             </div>
@@ -105,6 +101,12 @@
             </div>
             
             <div class="panel-content">
+                <!-- Server (2005 / 2004) -->
+                <div class="era-toggle" role="group" aria-label="Server">
+                    <button class="era-btn" data-era="2005">2005</button>
+                    <button class="era-btn" data-era="2004">2004</button>
+                </div>
+
                 <!-- Controls Section -->
                 <div class="worlds-controls">
                     <div class="detail-control">
@@ -117,6 +119,8 @@
                     <button class="refresh-btn" id="refreshWorldsBtn">Refresh</button>
                 </div>
                 
+                <div id="worldsMessage" class="hiscores-message" style="display: none;"></div>
+
                 <!-- Worlds List -->
                 <div class="worlds-list-container">
                     <div class="worlds-scroll">
@@ -136,6 +140,12 @@
             </div>
 
             <div class="panel-content">
+                <!-- Server (2005 / 2004) -->
+                <div class="era-toggle" role="group" aria-label="Server">
+                    <button class="era-btn" data-era="2005">2005</button>
+                    <button class="era-btn" data-era="2004">2004</button>
+                </div>
+
                 <!-- Search Section -->
                 <div class="hiscores-controls">
                     <input type="text" id="playerName" class="player-input" placeholder="Player name" autocomplete="off">

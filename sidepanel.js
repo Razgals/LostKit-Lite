@@ -49,27 +49,113 @@ function progressToNextLevel(level, xp) {
     return Math.max(0, Math.min(100, percent));
 }
 
+// Lost City runs two servers with the same accounts: 2004 and 2005. They differ
+// in how a world is addressed, where the world list comes from and where the
+// hiscores live. Everything that depends on the server reads it from here.
+const ERAS = {
+    '2005': {
+        id: '2005',
+        origin: 'https://2005.lostcity.rs',
+        worldUrl: (n, hd) => `https://w${n}-2005.lostcity.rs/rs2.cgi?plugin=0&world=${n}&lowmem=${hd ? 0 : 1}`
+    },
+    '2004': {
+        id: '2004',
+        origin: 'https://2004.lostcity.rs',
+        worldUrl: (n, hd) => `https://w${n}-2004.lostcity.rs/rs2.cgi?plugin=0&world=${n}&lowmem=${hd ? 0 : 1}`
+    }
+};
+const DEFAULT_ERA = '2005';
+
+// Which server a game tab's URL belongs to, or null if it is not a game world.
+// Game worlds are w{N}-{era}.lostcity.rs, or the website's /client page.
+function eraOfGameUrl(url) {
+    try {
+        const u = new URL(url);
+        const host = u.hostname.toLowerCase();
+        const world = /^w\d+-(2004|2005)\.lostcity\.rs$/.exec(host);
+        if (world) return world[1];
+        const site = /^(2004|2005)\.lostcity\.rs$/.exec(host);
+        if (site && u.pathname.startsWith('/client')) return site[1];
+    } catch (e) {
+        // not a URL we understand
+    }
+    return null;
+}
+
+// 2005 has no JSON world list on LostHQ yet, so read the official server list
+// page. If it can't be read, this fixed list still lets you pick a world, just
+// without player counts. Same list and parser as LostKit desktop and mobile.
+const WORLDS_2005_FALLBACK = [
+    { world: '1', location: 'US (East)', p2p: false },
+    { world: '2', location: 'US (East)', p2p: true },
+    { world: '3', location: 'Finland', p2p: true },
+    { world: '5', location: 'Australia', p2p: true },
+    { world: '7', location: 'Singapore', p2p: true }
+];
+
+function parse2005ServerList(html) {
+    const membersAt = html.search(/Members Worlds/i);
+    const locations = [...html.matchAll(/gamewin\/[a-z]+\.svg[^>]*>\s*([^<]+?)\s*<\/td>/gi)]
+        .map(m => ({ at: m.index, name: m[1].replace(/&nbsp;/g, ' ').trim() }));
+    const rows = [...html.matchAll(/<td[^>]*>\s*(?:<a [^>]*href="\/client\?world=(\d+)[^"]*"[^>]*>)?\s*World\s+(\d+)\s*(?:<\/a>)?\s*<\/td>\s*<td[^>]*>\s*([^<]*?)\s*<\/td>/gi)];
+    const list = [];
+    rows.forEach(m => {
+        const status = m[3] || '';
+        // A world without a link is offline: leave it out, it can't be joined.
+        if (!m[1] || /offline/i.test(status)) return;
+        const loc = locations.filter(l => l.at < m.index).pop();
+        const count = /(\d+)\s*players?/i.exec(status);
+        list.push({
+            world: m[2],
+            location: loc ? loc.name : '',
+            p2p: membersAt !== -1 && m.index > membersAt,
+            count: count ? parseInt(count[1], 10) : 0
+        });
+    });
+    return list;
+}
+
+// Extension API: Firefox exposes the promise-based `browser` namespace, Chrome
+// and Opera expose `chrome`. Using one name lets both builds share this file.
+// Escape text before it goes into innerHTML (world names come from a web page).
+function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[c]);
+}
+
+const ext = typeof browser !== 'undefined' ? browser : chrome;
+
 class LostKitLite {
     constructor() {
         this.externalWindows = true;
         this.ircWindowId = null;
         this.windowSettings = {};
         this.currentView = 'tools'; // 'tools', 'worlds' or 'hiscores'
-        this.worldsData = [];
+        this.worldsByEra = { '2004': [], '2005': [] };
         this.currentWorldUrl = '';
         this.isHighDetail = true;
         this.lastPlayer = '';
+        this.era = DEFAULT_ERA;
 
-        this.loadSettings();
         this.initializeEventListeners();
+        this.init();
+    }
+
+    async init() {
+        await this.loadSettings();
         this.applySettings();
         this.checkIRCWindow();
         this.detectCurrentWorld();
     }
 
+    get worldsData() {
+        return this.worldsByEra[this.era];
+    }
+
     async loadSettings() {
         try {
-            const result = await chrome.storage.local.get(['lostkit-settings']);
+            const result = await ext.storage.local.get(['lostkit-settings']);
             const savedSettings = result['lostkit-settings'];
             
             if (savedSettings) {
@@ -79,6 +165,7 @@ class LostKitLite {
                 this.ircWindowId = settings.ircWindowId || null;
                 this.isHighDetail = settings.isHighDetail !== undefined ? settings.isHighDetail : true;
                 this.lastPlayer = settings.lastPlayer || '';
+                this.era = ERAS[settings.era] ? settings.era : DEFAULT_ERA;
             } else {
                 this.setDefaultSettings();
             }
@@ -94,6 +181,7 @@ class LostKitLite {
         this.ircWindowId = null;
         this.isHighDetail = true;
         this.lastPlayer = '';
+        this.era = DEFAULT_ERA;
     }
 
     async saveSettings() {
@@ -102,23 +190,31 @@ class LostKitLite {
             windowSettings: this.windowSettings,
             ircWindowId: this.ircWindowId,
             isHighDetail: this.isHighDetail,
-            lastPlayer: this.lastPlayer
+            lastPlayer: this.lastPlayer,
+            era: this.era
         };
         
         try {
-            await chrome.storage.local.set({ 'lostkit-settings': JSON.stringify(settings) });
+            await ext.storage.local.set({ 'lostkit-settings': JSON.stringify(settings) });
         } catch (error) {
             console.error('Error saving settings:', error);
         }
     }
 
-    // Find the active Lost City game tab. In a docked side panel (Chrome) the
-    // active tab of the current window is the game tab. In the Opera popup-window
-    // fallback it is not, so search all windows for a Lost City tab as a fallback.
-    async getActiveGameTab() {
+    // Find a Lost City game tab, on the given server if `era` is set. In a
+    // docked side panel (Chrome) the active tab of the current window is the
+    // game tab. In the Opera popup-window fallback it is not, so search all
+    // windows as a fallback. Game tabs of the other server are left alone, so
+    // 2004 and 2005 can be played side by side in separate tabs.
+    async getActiveGameTab(era = null) {
+        const matchesEra = (tab) => {
+            const tabEra = tab && tab.url ? eraOfGameUrl(tab.url) : null;
+            return tabEra !== null && (era === null || tabEra === era);
+        };
+
         try {
-            const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-            if (active && active.url && active.url.includes('lostcity.rs')) {
+            const [active] = await ext.tabs.query({ active: true, currentWindow: true });
+            if (matchesEra(active)) {
                 return active;
             }
         } catch (error) {
@@ -126,8 +222,8 @@ class LostKitLite {
         }
 
         try {
-            const matches = await chrome.tabs.query({ url: '*://*.lostcity.rs/*' });
-            if (matches && matches.length) {
+            const matches = (await ext.tabs.query({ url: '*://*.lostcity.rs/*' })).filter(matchesEra);
+            if (matches.length) {
                 return matches.find(tab => tab.active) || matches[0];
             }
         } catch (error) {
@@ -137,15 +233,26 @@ class LostKitLite {
         return null;
     }
 
-    async detectCurrentWorld() {
+    // Look at the game tab of the selected server to mark the current world.
+    // If the tab in front is a game world, follow its server: that is the one
+    // the player is looking at.
+    async detectCurrentWorld(followActiveTab = false) {
         try {
-            const tab = await this.getActiveGameTab();
-            if (tab && tab.url) {
-                const worldMatch = tab.url.match(/w(\d+)-2004\.lostcity\.rs/);
-                if (worldMatch) {
-                    this.currentWorldUrl = tab.url;
-                    this.isHighDetail = this.detectDetailMode(tab.url);
+            if (followActiveTab) {
+                const [active] = await ext.tabs.query({ active: true, currentWindow: true });
+                const activeEra = active && active.url ? eraOfGameUrl(active.url) : null;
+                if (activeEra && activeEra !== this.era) {
+                    this.era = activeEra;
+                    this.updateEraButtons();
+                    this.saveSettings();
                 }
+            }
+
+            const tab = await this.getActiveGameTab(this.era);
+            this.currentWorldUrl = tab && tab.url ? tab.url : '';
+            if (this.currentWorldUrl) {
+                this.isHighDetail = this.detectDetailMode(this.currentWorldUrl);
+                document.getElementById('detailCheckbox').checked = this.isHighDetail;
             }
         } catch (error) {
             console.error('Error detecting current world:', error);
@@ -166,27 +273,42 @@ class LostKitLite {
         return match ? match[1] : null;
     }
 
-    async fetchWorldsData() {
+    async fetchWorldsData(era = this.era) {
+        let data = [];
         try {
-            const response = await fetch('https://2004.losthq.rs/pages/api/worlds.php');
-            const data = await response.json();
-            
-            // Ensure all worlds have both hd and ld URLs
-            data.forEach(world => {
-                if (!world.hd) {
-                    world.hd = `https://w${world.world}-2004.lostcity.rs/rs2.cgi?plugin=0&world=${world.world}&lowmem=0`;
-                }
-                if (!world.ld) {
-                    world.ld = `https://w${world.world}-2004.lostcity.rs/rs2.cgi?plugin=0&world=${world.world}&lowmem=1`;
-                }
-            });
-            
-            this.worldsData = data;
-            console.log(`Loaded ${data.length} worlds`);
+            data = era === '2005' ? await this.fetch2005Worlds() : await this.fetch2004Worlds();
         } catch (error) {
-            console.error('Error fetching worlds data:', error);
-            this.worldsData = [];
+            console.error(`Error fetching ${era} worlds:`, error);
         }
+
+        // Ensure all worlds have both hd and ld URLs
+        data.forEach(world => {
+            if (!world.hd) world.hd = ERAS[era].worldUrl(world.world, true);
+            if (!world.ld) world.ld = ERAS[era].worldUrl(world.world, false);
+        });
+
+        this.worldsByEra[era] = data;
+        console.log(`Loaded ${data.length} ${era} worlds`);
+    }
+
+    async fetch2004Worlds() {
+        const response = await fetch('https://2004.losthq.rs/pages/api/worlds.php');
+        if (!response.ok) throw new Error(`worlds ${response.status}`);
+        return await response.json();
+    }
+
+    async fetch2005Worlds() {
+        try {
+            const response = await fetch(`${ERAS['2005'].origin}/serverlist?hires.x=100&hires.y=77&method=0`);
+            if (response.ok) {
+                const parsed = parse2005ServerList(await response.text());
+                if (parsed.length) return parsed;
+            }
+        } catch (error) {
+            console.error('Could not read the 2005 server list:', error);
+        }
+        // count null = unknown, shown without a player count
+        return WORLDS_2005_FALLBACK.map(w => ({ ...w, count: null }));
     }
 
     initializeEventListeners() {
@@ -240,6 +362,13 @@ class LostKitLite {
             this.showToolsPanel();
         });
 
+        // Server toggles (one in World Switcher, one in Highscores)
+        document.querySelectorAll('.era-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                this.setEra(btn.dataset.era);
+            });
+        });
+
         // Lookup button + Enter key in player name input
         document.getElementById('lookupBtn').addEventListener('click', () => {
             this.lookupPlayer();
@@ -254,7 +383,34 @@ class LostKitLite {
     applySettings() {
         document.getElementById('externalWindows').checked = this.externalWindows;
         document.getElementById('detailCheckbox').checked = this.isHighDetail;
+        this.updateEraButtons();
         this.updateIRCButton();
+    }
+
+    updateEraButtons() {
+        document.querySelectorAll('.era-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.era === this.era);
+        });
+    }
+
+    // Switch the World Switcher and Highscores to another server.
+    async setEra(era) {
+        if (!ERAS[era] || era === this.era) return;
+        this.era = era;
+        this.updateEraButtons();
+        this.saveSettings();
+
+        if (this.currentView === 'worlds') {
+            await this.loadWorldsView();
+        } else if (this.currentView === 'hiscores') {
+            // Show the same player on the other server's hiscores.
+            if (document.getElementById('playerName').value.trim()) {
+                this.lookupPlayer();
+            } else {
+                document.getElementById('statsGrid').innerHTML = '';
+                document.getElementById('hiscoresError').style.display = 'none';
+            }
+        }
     }
 
     async toggleWorldSwitcher() {
@@ -271,12 +427,27 @@ class LostKitLite {
         document.getElementById('hiscoresPanel').style.display = 'none';
         document.getElementById('worldsPanel').style.display = 'flex';
 
-        if (this.worldsData.length === 0) {
-            await this.fetchWorldsData();
-        }
+        await this.detectCurrentWorld(true);
+        await this.loadWorldsView();
+    }
 
+    // Fill the world list for the selected server, fetching it the first time.
+    async loadWorldsView() {
+        const era = this.era;
+        if (this.worldsByEra[era].length === 0) {
+            document.getElementById('worldsList').innerHTML = '';
+            this.showWorldsMessage(`Loading ${era} worlds...`);
+            await this.fetchWorldsData(era);
+            if (era !== this.era) return; // switched server while loading
+        }
         await this.detectCurrentWorld();
         this.displayWorlds();
+    }
+
+    showWorldsMessage(text) {
+        const msg = document.getElementById('worldsMessage');
+        msg.textContent = text || '';
+        msg.style.display = text ? 'block' : 'none';
     }
 
     showToolsPanel() {
@@ -286,7 +457,7 @@ class LostKitLite {
         document.getElementById('toolsPanel').style.display = 'flex';
     }
 
-    showHiscores() {
+    async showHiscores() {
         this.currentView = 'hiscores';
         document.getElementById('toolsPanel').style.display = 'none';
         document.getElementById('worldsPanel').style.display = 'none';
@@ -298,6 +469,9 @@ class LostKitLite {
             input.value = this.lastPlayer;
         }
         input.focus();
+
+        // Default to the server of the game tab in front, if there is one.
+        await this.detectCurrentWorld(true);
     }
 
     async lookupPlayer() {
@@ -312,13 +486,17 @@ class LostKitLite {
             return;
         }
 
+        const era = this.era;
+        const requestId = (this.hiscoresRequestId = (this.hiscoresRequestId || 0) + 1);
+
         statsGrid.innerHTML = '';
         error.style.display = 'none';
+        loading.textContent = `Loading ${era} hiscores...`;
         loading.style.display = 'block';
 
         try {
             const response = await fetch(
-                `https://2004.lostcity.rs/api/hiscores/player/${encodeURIComponent(playerName)}`
+                `${ERAS[era].origin}/api/hiscores/player/${encodeURIComponent(playerName)}`
             );
 
             if (!response.ok) {
@@ -326,14 +504,22 @@ class LostKitLite {
             }
 
             const data = await response.json();
+            if (requestId !== this.hiscoresRequestId) return; // a newer lookup took over
+            if (!Array.isArray(data) || data.length === 0) {
+                throw new Error('Player not found');
+            }
             this.lastPlayer = playerName;
             this.saveSettings();
             this.displayPlayerStats(data);
         } catch (err) {
+            if (requestId !== this.hiscoresRequestId) return;
             console.error('Error fetching player data:', err);
+            error.textContent = `Player not found on the ${era} hiscores.`;
             error.style.display = 'block';
         } finally {
-            loading.style.display = 'none';
+            if (requestId === this.hiscoresRequestId) {
+                loading.style.display = 'none';
+            }
         }
     }
 
@@ -396,7 +582,13 @@ class LostKitLite {
     displayWorlds() {
         const container = document.getElementById('worldsList');
         container.innerHTML = '';
-        
+
+        if (this.worldsData.length === 0) {
+            this.showWorldsMessage(`Could not load the ${this.era} worlds. Try Refresh.`);
+            return;
+        }
+        this.showWorldsMessage('');
+
         const currentWorld = this.extractWorldNumber(this.currentWorldUrl);
         const currentDetail = this.detectDetailMode(this.currentWorldUrl);
         
@@ -411,12 +603,14 @@ class LostKitLite {
             
             const detailText = this.isHighDetail ? 'HD' : 'LD';
             const flagFile = this.getFlagFilename(world.location);
+            const location = escapeHtml(world.location);
+            const worldNumber = escapeHtml(world.world);
             
             btn.innerHTML = `
-                <img src="images/${flagFile}" alt="${world.location}" class="world-flag">
+                <img src="images/${flagFile}" alt="${location}" class="world-flag">
                 <span class="world-info">
-                    <span class="world-number">World ${world.world}</span>
-                    <span class="world-details">${world.count} players - ${world.location} (${detailText})</span>
+                    <span class="world-number">World ${worldNumber}${world.p2p === false ? ' <span class="world-free">Free</span>' : ''}</span>
+                    <span class="world-details">${world.count == null ? '' : `${escapeHtml(world.count)} players - `}${location} (${detailText})</span>
                 </span>
             `;
             
@@ -453,22 +647,24 @@ class LostKitLite {
         const worldUrl = this.isHighDetail ? world.hd : world.ld;
         
         try {
-            const tab = await this.getActiveGameTab();
+            // Reuse this server's game tab; a game tab of the other server is
+            // left running, so both can be played side by side.
+            const tab = await this.getActiveGameTab(this.era);
 
-            // Check if we found a game world tab to update
-            const isGameWorld = tab && tab.url && tab.url.includes('2004.lostcity.rs');
-
-            if (isGameWorld) {
-                // Update current tab
-                await chrome.tabs.update(tab.id, { url: worldUrl });
-                this.currentWorldUrl = worldUrl;
-                this.displayWorlds();
-                console.log(`Switched to World ${world.world} (${this.isHighDetail ? 'HD' : 'LD'})`);
+            if (tab) {
+                await ext.tabs.update(tab.id, { url: worldUrl, active: true });
+                try {
+                    await ext.windows.update(tab.windowId, { focused: true });
+                } catch (e) {
+                    // focusing is best effort
+                }
+                console.log(`Switched to ${this.era} World ${world.world} (${this.isHighDetail ? 'HD' : 'LD'})`);
             } else {
-                // Open in new tab if not currently on game world
-                await chrome.tabs.create({ url: worldUrl });
-                this.currentWorldUrl = worldUrl;
+                // No game tab for this server yet: open one
+                await ext.tabs.create({ url: worldUrl });
             }
+            this.currentWorldUrl = worldUrl;
+            this.displayWorlds();
         } catch (error) {
             console.error('Error switching world:', error);
         }
@@ -479,9 +675,13 @@ class LostKitLite {
         btn.textContent = 'Refreshing...';
         btn.disabled = true;
         
-        await this.fetchWorldsData();
-        this.displayWorlds();
-        
+        const era = this.era;
+        await this.fetchWorldsData(era);
+        if (era === this.era) {
+            await this.detectCurrentWorld();
+            this.displayWorlds();
+        }
+
         btn.textContent = 'Refresh';
         btn.disabled = false;
     }
@@ -489,7 +689,7 @@ class LostKitLite {
     async checkIRCWindow() {
         if (this.ircWindowId) {
             try {
-                const window = await chrome.windows.get(this.ircWindowId);
+                const window = await ext.windows.get(this.ircWindowId);
                 if (!window) {
                     this.ircWindowId = null;
                     this.updateIRCButton();
@@ -518,7 +718,7 @@ class LostKitLite {
     async toggleIRCWindow() {
         if (this.ircWindowId) {
             try {
-                await chrome.windows.remove(this.ircWindowId);
+                await ext.windows.remove(this.ircWindowId);
                 this.ircWindowId = null;
             } catch (error) {
                 console.error('Error closing IRC window:', error);
@@ -533,7 +733,7 @@ class LostKitLite {
             };
 
             try {
-                const window = await chrome.windows.create({
+                const window = await ext.windows.create({
                     url: 'https://irc.losthq.rs',
                     type: 'popup',
                     width: windowSettings.width,
@@ -545,7 +745,7 @@ class LostKitLite {
                 
                 this.ircWindowId = window.id;
                 
-                chrome.windows.onRemoved.addListener((windowId) => {
+                ext.windows.onRemoved.addListener((windowId) => {
                     if (windowId === this.ircWindowId) {
                         this.ircWindowId = null;
                         this.updateIRCButton();
@@ -554,8 +754,8 @@ class LostKitLite {
                 });
 
                 // Persist size/position where the onBoundsChanged event is available.
-                if (chrome.windows.onBoundsChanged) {
-                    chrome.windows.onBoundsChanged.addListener((window) => {
+                if (ext.windows.onBoundsChanged) {
+                    ext.windows.onBoundsChanged.addListener((window) => {
                         if (window.id === this.ircWindowId) {
                             this.windowSettings.irc = {
                                 width: window.width,
@@ -591,7 +791,7 @@ class LostKitLite {
             };
 
             try {
-                const window = await chrome.windows.create({
+                const window = await ext.windows.create({
                     url: url,
                     type: 'popup',
                     width: windowSettings.width,
@@ -601,8 +801,8 @@ class LostKitLite {
                 });
 
                 // Persist size/position where the onBoundsChanged event is available.
-                if (chrome.windows.onBoundsChanged) {
-                    chrome.windows.onBoundsChanged.addListener((updatedWindow) => {
+                if (ext.windows.onBoundsChanged) {
+                    ext.windows.onBoundsChanged.addListener((updatedWindow) => {
                         if (updatedWindow.id === window.id) {
                             this.windowSettings[windowKey] = {
                                 width: updatedWindow.width,
@@ -617,10 +817,10 @@ class LostKitLite {
 
             } catch (error) {
                 console.error('Error opening window:', error);
-                chrome.tabs.create({ url: url });
+                ext.tabs.create({ url: url });
             }
         } else {
-            chrome.tabs.create({ url: url });
+            ext.tabs.create({ url: url });
         }
     }
 }

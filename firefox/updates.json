@@ -1,0 +1,12 @@
+{
+  "addons": {
+    "lostkit-lite@lostcity": {
+      "updates": [
+        {
+          "version": "1.3.0",
+          "update_link": "https://github.com/Razgals/LostKit-Lite/releases/download/v1.3.0/LostKitLite-firefox.xpi"
+        }
+      ]
+    }
+  }
+}
